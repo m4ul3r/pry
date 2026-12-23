@@ -4091,7 +4091,51 @@ def build_parser() -> argparse.ArgumentParser:
                                 "accumulate across repeated passes through the range")
     trace_cmd.set_defaults(handler=_trace)
 
+    # --- last-write ---
+    last_write = subparsers.add_parser(
+        "last-write", help="Find what last wrote an address in a guest recorded with `qmu record`",
+        description="Replay a recorded guest and report the last write to an address before a given "
+                    "instruction: the instruction, its source line, the value before and after, the task "
+                    "and the backtrace. Every answer is checked in a second replay; when it cannot be, the "
+                    "result is `unknown` with the reason, and the exit code is 1.",
+    )
+    _common_io_options(last_write)
+    last_write.add_argument("recording", type=Path, metavar="RECORDING", help="Directory made by `qmu record`")
+    last_write.add_argument("address", type=_nonneg_int, metavar="ADDRESS",
+                            help="Virtual address in the address space current at the end point")
+    last_write.add_argument("--length", type=_positive_int, default=8, metavar="N",
+                            help="Bytes to ask about (default: 8; at most 32, aligned to 8)")
+    last_write.add_argument("--phys", action="store_true", help="ADDRESS is a guest-physical address")
+    last_write.add_argument("--pte", action="store_true",
+                            help="Ask about the page-table entry that maps ADDRESS at the end point")
+    last_write.add_argument("--before", type=_positive_int, metavar="ICOUNT",
+                            help="End point: only instructions before this count (default: the whole "
+                                 "recording). `monitor info replay` prints the count at any stop")
+    last_write.add_argument("--symbols", type=Path, metavar="PATH",
+                            help="The guest's vmlinux (default: the one named in the recording)")
+    last_write.add_argument("--history", action="store_true",
+                            help="Also list every write to the range, by any writer")
+    last_write.set_defaults(handler=_last_write)
+
     return parser
+
+
+def _last_write(args: argparse.Namespace) -> int:
+    """What last wrote an address in a recorded guest; needs no running bridge."""
+    try:
+        from .replay import lastwrite, report
+
+        answer = lastwrite.LastWrite(
+            lastwrite.load(args.recording), args.address, args.length, physical=args.phys, end=args.before,
+            symbols=args.symbols, history=args.history, pte=args.pte,
+            progress=lambda message: print(f"{message} ...", file=sys.stderr, flush=True),
+        ).run()
+    except KeyboardInterrupt:
+        _emit_error(args, "interrupted; nothing the query started is left")
+        return 130
+    _render_result(report.render(answer) if args.format == "text" else answer, fmt=args.format,
+                   out_path=args.out, stem="last-write")
+    return 0 if answer["status"] == "found" else 1
 
 
 def _match_option(parser: argparse.ArgumentParser, tok: str) -> argparse.Action | None:

@@ -161,6 +161,7 @@ pry break set *0x40656e --rebase myprogram --image-base 0x400000
 | Command | Description |
 |---------|-------------|
 | `pry trace` | Trace memory accesses within a code range |
+| `pry last-write <recording> <addr>` | Find what last wrote an address in a guest recorded with `qmu record` (`--before`, `--phys`, `--pte`, `--history`) |
 
 ```bash
 pry trace --watch 0x7fffffffd5d4 --range 0x404610-0x405e30
@@ -168,6 +169,22 @@ pry trace --watch 0x7fffffffd5d4 --watch-size 4 --range 0x404610-0x405e30 --type
 ```
 
 Uses hardware watchpoints while single-stepping instructions inside the range, continuing outside it. Persistent entry breakpoints at every decoded instruction cover arbitrary branch re-entry and concurrent callers returning to the same address. Setup time and breakpoint storage scale with the number of instructions: use tight, stable-code ranges beginning at an instruction boundary. Hits distinguish the accessing `pc`/`asm` from GDB's observed `stop_pc`/`stop_asm`; `--max-hits` stops on the final counted access. Stepping temporarily isolates the source thread and can affect multithreaded timing. Interrupt acknowledgement waits for trace cancellation and internal-breakpoint cleanup; timeouts return partial results. Confirmed exits remain successful; remote loss is an operational error.
+
+### Last write in a recorded guest
+
+```bash
+qmu record start DIR --kernel bzImage --vmlinux vmlinux   # ... reproduce the problem, then:
+qmu record stop DIR
+pry last-write DIR 0xffffffff82a01000 --before 123456789
+```
+
+`pry last-write` names what last wrote an address in a guest, up to a given instruction of a recorded run: the instruction with its source line, task, registers and backtrace, or the interrupt, page-table walk or device. It replays the recording several times and checks the answer against the guest's RAM, seen from outside. When something does not fit together, the answer is `unknown`, with the reason.
+
+It needs an x86-64 Linux host with, besides GDB:
+
+- [qmu](https://github.com/m4ul3r/qmu) with `qmu record`, on `PATH` or named by `$PRY_QMU`
+- `gcc`, `pkg-config` and the glib headers (Ubuntu: `libglib2.0-dev`), to build a QEMU plugin and a watcher on first use
+- the QEMU of Ubuntu 24.04 (`qemu-system-x86` 1:8.2.2+ds-0ubuntu1.20). pry reads QEMU's own structures, so it refuses a build whose layout it does not know. `python -m pry.replay.layouts QEMU DEBUG_DIR` prints the layout of another build from its debug symbols
 
 ### Inspection
 
@@ -277,4 +294,4 @@ pytest
 
 ## License
 
-MIT
+pry is MIT licensed (`LICENSE`), except for some C code of `pry last-write`, which is GPL-2.0-or-later (`LICENSES/GPL-2.0-or-later.txt`): in `src/pry/replay/native/`, the QEMU plugin `lastwrite.c`, `hostwatch.c`, `shared.h` and QEMU's own `qemu-plugin.h` (from 8.2.2, unchanged), and `tests/replay_guest/calls.c`. pry only compiles and starts this code: the plugin runs inside QEMU, and `hostwatch` is a program of its own.

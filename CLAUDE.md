@@ -29,6 +29,8 @@ uv run pytest -v                           # Verbose output
 
 No live GDB needed: `tests/test_bridge.py` injects a fake `gdb` module into `sys.modules` before importing the plugin, and other tests mock the transport layer. `tmp/` holds scratch C programs and binaries for manual end-to-end testing; it is not used by pytest.
 
+`tests/test_last_write.py` is the exception: where QEMU and a qmu with `qmu record` are installed, it records and replays a small guest, which takes about a minute. Elsewhere it is skipped with the reason. `tests/replay_guest/check.py` asks about everything in that guest; run it after a change in `src/pry/replay/`.
+
 ## Architecture
 
 ### Two-Process Model
@@ -53,6 +55,15 @@ The bridge runs a threaded socket server inside GDB, but the GDB Python API is o
 
 `write_output_result()` counts tokens (`o200k_base` via tiktoken); output over 10k tokens is spilled to `<cache_home>/spills/<date>/` (via `spill_root()`) and replaced by a JSON artifact envelope (path, bytes, tokens, sha256, summary). `--out <path>` always writes to a file. This is deliberate context-window protection for agents — don't bypass it when adding commands.
 
+### Recorded Guests (src/pry/replay/)
+
+`pry last-write` does not use the bridge. It starts its own replays of a recording made by `qmu record`, looks at QEMU from inside (a TCG plugin) and from outside (`hostwatch`: hardware watchpoints on the guest's RAM), and answers `unknown` when the two do not fit together. `lastwrite.py` explains the method. Easy to break:
+
+- A replay is stopped only once (`Replay.run_to`): stopping the VM can change what the guest does next, and nothing reports it.
+- Everything a query starts gets `Workdir.environment`. That is how it is found and ended when pry is killed (`cleanup.py`).
+- Offsets into QEMU's structures hold for one QEMU build each (`layouts.py`).
+- `native/` is C code that is compiled on the user's machine. It is GPL-2.0-or-later, the rest of pry is MIT.
+
 ### Key Files
 
 - `src/pry/cli.py` - CLI commands, argument parsing, and per-command `_render_*_text()` output rendering
@@ -61,6 +72,7 @@ The bridge runs a threaded socket server inside GDB, but the GDB Python API is o
 - `src/pry/paths.py` - Shared filesystem locations for cache, plugin, and skills
 - `plugin/pry_agent_bridge/bridge.py` - GDB-side request dispatcher and operation handlers
 - `plugin/pry_agent_bridge/paths.py` / `version.py` - Duplicates of `src/pry/paths.py` / `version.py`; the plugin must be importable inside GDB without the `pry` package, so keep both copies in sync when editing either
+- `src/pry/replay/` - `pry last-write` (see above)
 - `skills/pry/SKILL.md` - Bundled agent skill documenting the CLI; update it when adding or changing commands
 
 ## Conventions
@@ -69,4 +81,4 @@ The bridge runs a threaded socket server inside GDB, but the GDB Python API is o
 - Use `BridgeError` for user-facing command failures.
 - Read commands generally default to `--format text`; installation/setup commands can expose JSON with `--format json`.
 - Adding a bridge op means: handler + dispatch entry + lock classification in `bridge.py`, a CLI subcommand and text renderer in `cli.py`, and usually a `skills/pry/SKILL.md` update.
-- Test files mirror source behavior in `tests/test_cli.py`, `tests/test_bridge.py`, `tests/test_transport.py`, and `tests/test_output.py`.
+- Test files mirror source behavior in `tests/test_cli.py`, `tests/test_bridge.py`, `tests/test_transport.py`, and `tests/test_output.py`; for `src/pry/replay/`, in `tests/test_replay.py` and `tests/test_last_write.py`.
