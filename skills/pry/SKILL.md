@@ -418,6 +418,27 @@ Options:
 - `--max-hits N` — stop after this many hits, accumulated across passes (default: 10000)
 - `--timeout N` — max seconds (default: 120)
 
+## Last Write in a Recorded Guest
+
+`pry last-write` answers "what last wrote this address?" for a guest recorded with `qmu record` (x86_64, one vCPU). It starts its own replays, so it needs no GDB session and leaves a running one alone.
+
+```bash
+pry last-write DIR 0xffffffff82a01000                       # up to the end of the recording
+pry last-write DIR 0xffffffff82a01000 --before 123456789    # up to that instruction, e.g. the crash
+pry last-write DIR 0x2a01000 --phys --length 4              # guest-physical address
+pry last-write DIR 0x7f0000001000 --pte                     # the page-table entry that maps this address
+pry last-write DIR 0xffffffff82a01000 --history             # every write, oldest first
+```
+
+To find the address and the end point, stop a replay and look around: `qmu replay DIR --gdb --stop-at N`, then `pry connect localhost:PORT`. `pry gdb "monitor info replay"` prints the instruction count. Addresses and counts are the same in every replay. **Trust only the first stop of a replay** and start another one for the next point: after a stop, the guest can go on differently from the recording, and nothing reports it.
+
+- **The writer can be** a guest instruction, an interrupt or exception, the CPU's page-table walker, or a device (DMA, a disk read). The host watches the guest's RAM to find it. For a disk read the instruction count is approximate.
+- **`unknown`, with exit code 1,** means the answer could not be checked; the reason says why. It does not mean that nothing wrote the address: that is an answer of its own, with exit code 0.
+- **The last write is often not the bug.** If the result says `(unchanged)`, the write left the same value, and the text also names the last change. For memory that was reused, `--history` shows who owned it before.
+- **A user address** is looked up in the address space loaded at the end point, and the result names that task. For another process, use `--phys`.
+- **It can take minutes.** A question replays the recording two or three times, up to the end point. The first question about a recording also replays all of it once, and idle guest time replays in real time. Stop a recording soon after the event. You can end a question at any time: its VM and files go with it, even after `kill -9`.
+- **Limits:** at most 32 bytes, aligned to 8. It reads QEMU's own memory, so it refuses a QEMU build it does not know, and one that can fill guest RAM behind its back (io_uring, Linux AIO, vhost, shared memory).
+
 ## Inspection Commands
 
 ```bash
