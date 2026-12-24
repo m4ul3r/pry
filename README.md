@@ -178,13 +178,13 @@ qmu record stop DIR
 pry last-write DIR 0xffffffff82a01000 --before 123456789
 ```
 
-`pry last-write` names what last wrote an address in a guest, up to a given instruction of a recorded run: the instruction with its source line, task, registers and backtrace, or the interrupt, page-table walk or device. It replays the recording several times and checks the answer against the guest's RAM, seen from outside. When something does not fit together, the answer is `unknown`, with the reason.
+`pry last-write` names what last wrote an address in an x86_64, arm64 or arm32 guest, up to a given instruction of a recorded run: the instruction with its source line, task, registers and backtrace, or the interrupt, page-table walk or device. It replays the recording several times and checks the answer against the guest's RAM, seen from outside. When something does not fit together, the answer is `unknown`, with the reason.
 
-It needs an x86-64 Linux host with, besides GDB:
+It needs an x86-64 Linux host with, besides GDB (`gdb-multiarch` for ARM guests):
 
 - [qmu](https://github.com/m4ul3r/qmu) with `qmu record`, on `PATH` or named by `$PRY_QMU`
 - `gcc`, `pkg-config` and the glib headers (Ubuntu: `libglib2.0-dev`), to build a QEMU plugin and a watcher on first use
-- the QEMU of Ubuntu 24.04 (`qemu-system-x86` 1:8.2.2+ds-0ubuntu1.20). pry reads QEMU's own structures, so it refuses a build whose layout it does not know. `python -m pry.replay.layouts QEMU DEBUG_DIR` prints the layout of another build from its debug symbols
+- the QEMU of Ubuntu 24.04 (`qemu-system-x86` or `qemu-system-arm` 1:8.2.2+ds-0ubuntu1.20). pry reads QEMU's own structures, so it refuses a build whose layout it does not know. `python -m pry.replay.layouts QEMU DEBUG_DIR` prints the layout of another build from its debug symbols
 
 ### Inspection
 

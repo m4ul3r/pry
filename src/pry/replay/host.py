@@ -17,11 +17,13 @@ from .elf import Elf
 from .layouts import Layout
 from .session import ReplayError
 
-# QEMU functions that say what kind of write this was. The innermost match decides.
+# QEMU functions that say what kind of write this was. The innermost match decides. They are visible without
+# QEMU's debug symbols too: every page walk goes through one of the exported ones.
 _KINDS = {
     **dict.fromkeys(("do_interrupt_all", "do_interrupt_x86_hardirq", "x86_cpu_do_interrupt",
                      "x86_cpu_exec_interrupt", "do_interrupt64", "do_interrupt_protected"), "interrupt"),
-    **dict.fromkeys(("x86_cpu_tlb_fill", "mmu_translate", "get_physical_address"), "page-walk"),
+    **dict.fromkeys(("x86_cpu_tlb_fill", "mmu_translate", "get_physical_address",
+                     "arm_cpu_tlb_fill", "get_phys_addr", "get_phys_addr_with_space_nogpc"), "page-walk"),
     "do_smm_enter": "smm",
     # The device side of memory accesses. Under an I/O instruction these sit above guest code.
     **dict.fromkeys(("memory_region_dispatch_write", "memory_region_dispatch_read", "address_space_write",
@@ -65,6 +67,9 @@ class HostNames:
         """Is `addr` in QEMU's code buffer, which holds translated guest instructions?"""
         return any(start <= addr < end and code and not path.startswith("/usr") and not path.startswith("[")
                    for start, end, _, code, path in self._maps if start <= addr < end)
+
+    def in_library(self, addr: int) -> bool:
+        return any(start <= addr < end and ".so" in Path(path).name for start, end, _, _, path in self._maps)
 
     def name(self, addr: int) -> str:
         for start, end, offset, _, path in self._maps:
@@ -129,6 +134,20 @@ class HostWrite:
         return first + begun - 1, 1
 
     @property
+    def env(self) -> bytes:
+        """The start of QEMU's CPU state at that moment."""
+        return bytes.fromhex(self.raw["env"])
+
+    @property
+    def code(self) -> int:
+        """The first four bytes of the guest instruction that ran, or that ran last."""
+        return int(self.raw["code"])
+
+    def exact(self, pc: int) -> int:
+        """`pc` from the CPU state, which has only the page right while guest code runs, made exact."""
+        return pc & ~0xFFF | self.raw["offset"] if self.by_guest_code else pc
+
+    @property
     def functions(self) -> list[str]:
         """`calls` without offsets and compiler suffixes."""
         return [call.split("+")[0].split(".")[0] for call in self.calls]
@@ -155,7 +174,12 @@ class HostWrite:
         if not first.startswith("guest code") and self.raw["top"] not in chain:
             # In a leaf like memcpy the caller is only on top of the stack.
             caller = self.names.name(self.raw["top"])
-            if "+" in caller and not caller.startswith(("guest code", "anonymous", "0x")):
+            if caller == "guest code":
+                # QEMU's code for `dc zva` ends with a jump into memset, so its own frame is gone.
+                known = not self.raw["frames"] and self.names.in_library(chain[0])
+            else:
+                known = "+" in caller and not caller.startswith(("anonymous", "0x"))
+            if known:
                 chain.insert(1, self.raw["top"])
         return [self.names.name(addr) for addr in chain]
 
@@ -175,7 +199,7 @@ class HostWrite:
 
 
 class HostWatch:
-    """The host's view of every write to some bytes of guest RAM, from the plugin's `arm=` until QEMU exits.
+    """The host's view of every write to some bytes of guest RAM, from the plugin's `from=` until QEMU exits.
 
     It attaches to a replay that is still paused before its first instruction."""
 

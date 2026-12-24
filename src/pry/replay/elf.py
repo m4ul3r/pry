@@ -1,4 +1,4 @@
-"""Just enough ELF64 to name an address and to read a file's own bytes back."""
+"""Just enough ELF to name an address and to read a file's own bytes back."""
 from __future__ import annotations
 
 import bisect
@@ -8,10 +8,9 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-_SHDR = struct.Struct("<IIQQQQIIQQ")
-_SYM = struct.Struct("<IBBHQQ")
 _SHF_EXEC = 4
 _SHT_SYMTAB, _SHT_NOTE, _SHT_NOBITS, _SHT_DYNSYM = 2, 7, 8, 11
+_STT_FUNC = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,15 +28,20 @@ class Section:
 
 
 class Elf:
+    ARM, X86_64, AARCH64 = 40, 62, 183  # `machine`
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         with self.path.open("rb") as handle:
             self._map = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
-        if self._map[:6] != b"\x7fELF\x02\x01":
-            raise ValueError(f"{path} is not a 64-bit little-endian ELF file")
-        shoff, = struct.unpack_from("<Q", self._map, 0x28)
-        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", self._map, 0x3A)
-        raw = [_SHDR.unpack_from(self._map, shoff + i * shentsize) for i in range(shnum)]
+        if self._map[:4] != b"\x7fELF" or self._map[4] not in (1, 2) or self._map[5] != 1:
+            raise ValueError(f"{path} is not a little-endian ELF file")
+        self._is_64bit = self._map[4] == 2
+        self.machine, = struct.unpack_from("<H", self._map, 0x12)
+        shoff, = struct.unpack_from("<Q", self._map, 0x28) if self._is_64bit else struct.unpack_from("<I", self._map, 0x20)
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", self._map, 0x3A if self._is_64bit else 0x2E)
+        header = struct.Struct("<IIQQQQIIQQ" if self._is_64bit else "<IIIIIIIIII")
+        raw = [header.unpack_from(self._map, shoff + i * shentsize) for i in range(shnum)]
         names = raw[shstrndx][4] if raw else 0
         self.sections = [
             Section(self._str(names + n), kind, flags, addr, offset, size, link)
@@ -54,6 +58,12 @@ class Elf:
                 return self._map[section.offset + 16:section.offset + section.size].hex()
         return None
 
+    def _entries(self, data: bytes) -> list[tuple[int, int, int, int, int]]:
+        """(name, info, section, value, size) of each symbol."""
+        if self._is_64bit:
+            return [(name, info, index, value, size) for name, info, _, index, value, size in struct.iter_unpack("<IBBHQQ", data)]
+        return [(name, info, index, value, size) for name, value, size, info, _, index in struct.iter_unpack("<IIIBBH", data)]
+
     @cached_property
     def _symbols(self) -> list[tuple[int, int, int, str]]:
         """(address, size, type, name) of the full symbol table, or of the dynamic one."""
@@ -62,12 +72,16 @@ class Elf:
         if table is None:
             return []
         strings = self.sections[table.link].offset
-        data = self._map[table.offset:table.offset + table.size]
-        return [
-            (value, size, info & 15, self._str(strings + name))
-            for name, info, _, index, value, size in _SYM.iter_unpack(data)
-            if index and name and value
-        ]
+        found = []
+        for offset, info, index, value, size in self._entries(self._map[table.offset:table.offset + table.size]):
+            if index and offset and value:
+                name, kind = self._str(strings + offset), info & 15
+                if self.machine in (self.ARM, self.AARCH64) and name[:2] in ("$x", "$d", "$a", "$t") and name[2:3] in ("", "."):
+                    continue  # marks where code and data begin, and names nothing
+                if self.machine == self.ARM and kind == _STT_FUNC:
+                    value &= ~1  # set for Thumb code
+                found.append((value, size, kind, name))
+        return found
 
     @cached_property
     def _by_name(self) -> dict[str, int]:
@@ -81,7 +95,7 @@ class Elf:
         """Labels in executable sections, each reaching at most to the next one."""
         found: dict[int, tuple[int, int, str]] = {}
         for value, size, kind, name in self._symbols:
-            if kind in (0, 2, 10) and self.is_code(value) and not name.startswith((".L", "__pfx_")):
+            if kind in (0, _STT_FUNC, 10) and self.is_code(value) and not name.startswith((".L", "__pfx_")):
                 best = found.get(value)
                 if best is None or (kind != 0, size) > (best[0] != 0, best[1]):
                     found[value] = (kind, size, name)
@@ -102,6 +116,11 @@ class Elf:
         _, size, name = entries[index]
         offset = addr - starts[index]
         return None if size and offset >= size else (name, offset)
+
+    def symbol_at(self, addr: int) -> tuple[str, int] | None:
+        """(name, offset) of the code or data symbol covering `addr`."""
+        found = max(((value, name) for value, size, _, name in self._symbols if value <= addr < value + max(size, 1)), default=None)
+        return found and (found[1], addr - found[0])
 
     def read(self, addr: int, size: int) -> bytes | None:
         """The file's bytes for a link-time address."""

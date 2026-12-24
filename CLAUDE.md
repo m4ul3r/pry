@@ -29,7 +29,7 @@ uv run pytest -v                           # Verbose output
 
 No live GDB needed: `tests/test_bridge.py` injects a fake `gdb` module into `sys.modules` before importing the plugin, and other tests mock the transport layer. `tmp/` holds scratch C programs and binaries for manual end-to-end testing; it is not used by pytest.
 
-`tests/test_last_write.py` is the exception: where QEMU and a qmu with `qmu record` are installed, it records and replays a small guest, which takes about a minute. Elsewhere it is skipped with the reason. `tests/replay_guest/check.py` asks about everything in that guest; run it after a change in `src/pry/replay/`.
+`tests/test_last_write.py` is the exception: where QEMU and a qmu with `qmu record` are installed, it records and replays small guests for x86-64, arm64 and arm32, which takes about two minutes. Guests whose compiler or QEMU is missing are skipped with the reason. After a change in `src/pry/replay/`, run `tests/replay_guest/check.py --guest GUEST`, which asks about everything in a guest.
 
 ## Architecture
 
@@ -62,6 +62,8 @@ The bridge runs a threaded socket server inside GDB, but the GDB Python API is o
 - A replay is stopped only once (`Replay.run_to`): stopping the VM can change what the guest does next, and nothing reports it.
 - Everything a query starts gets `Workdir.environment`. That is how it is found and ended when pry is killed (`cleanup.py`).
 - Offsets into QEMU's structures hold for one QEMU build each (`layouts.py`).
+- What differs between guests is in `x86.py` and `arm.py`, which have the same interface. On ARM, QEMU's `gva2gpa` and GDB see memory with the rights of the code that runs, so pry walks the page tables itself (`armwalk.py`; `tests/replay_guest/armwalk_fuzz.py` compares it with QEMU's walk) and reads the running task itself (`linux.py`). In 32-bit assembly GDB guesses the caller; `unwind32.py` takes it from the kernel's own unwind tables.
+- Not every write of a guest instruction is a store that the plugin sees (`dc zva`, SET*, CPY*, `vmrun`). `lastwrite.py` calls those `Silent`. Whatever lists writers has to include them.
 - `native/` is C code that is compiled on the user's machine. It is GPL-2.0-or-later, the rest of pry is MIT.
 
 ### Key Files
@@ -81,4 +83,4 @@ The bridge runs a threaded socket server inside GDB, but the GDB Python API is o
 - Use `BridgeError` for user-facing command failures.
 - Read commands generally default to `--format text`; installation/setup commands can expose JSON with `--format json`.
 - Adding a bridge op means: handler + dispatch entry + lock classification in `bridge.py`, a CLI subcommand and text renderer in `cli.py`, and usually a `skills/pry/SKILL.md` update.
-- Test files mirror source behavior in `tests/test_cli.py`, `tests/test_bridge.py`, `tests/test_transport.py`, and `tests/test_output.py`; for `src/pry/replay/`, in `tests/test_replay.py` and `tests/test_last_write.py`.
+- Test files mirror source behavior in `tests/test_cli.py`, `tests/test_bridge.py`, `tests/test_transport.py`, and `tests/test_output.py`; for `src/pry/replay/`, in `tests/test_replay.py`, `tests/test_arm.py` and `tests/test_last_write.py`.

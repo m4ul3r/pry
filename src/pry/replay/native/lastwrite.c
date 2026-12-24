@@ -12,15 +12,15 @@
  *                  it happened.
  *
  * With `pa=` hostwatch watches the same bytes from outside. `info=` names a file that tells it where to
- * look in this process, and `arm=` is the instruction count from which it must see every write: the
+ * look in this process, and `from=` is the instruction count from which it must see every write: the
  * plugin has it set its watchpoints there, because stopping the VM for that would change the guest.
  *
  * `end=` is an instruction count. The CPU's state just before it is logged, to compare two replays there.
  *
  * `task=` says where Linux keeps the running task, so that each record names it.
  *
- * What the plugin API cannot give (instruction count, live PC, CR3) is read from QEMU's own
- * structures at offsets passed in `layout=`; the caller keys them by QEMU build id.
+ * What the plugin API cannot give (instruction count, live PC, privilege level) is read from QEMU's own
+ * structures at offsets passed in `layout=` and `x86=` or `arm=`; the caller keys them by QEMU build id.
  *
  * Copyright (c) 2026 m4ul3r
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -49,6 +49,7 @@ extern __thread char *current_cpu;
 extern __thread char *tcg_ctx;
 extern char timers_state[];
 extern void cpu_physical_memory_rw(uint64_t addr, void *buf, uint64_t len, bool is_write);
+extern bool cpu_physical_memory_is_io(uint64_t addr);
 extern void *qemu_get_cpu(int index);
 extern void *qemu_ram_block_by_name(const char *name);
 extern void *qemu_ram_get_host_addr(void *block);
@@ -69,26 +70,21 @@ struct rec {
     uint64_t pc;      /* linear address of that instruction, as executed */
     uint64_t vaddr;   /* first byte of this piece */
     uint64_t paddr;   /* first byte of this piece; ~0 when unresolved */
-    uint64_t cr3;
+    uint32_t code;    /* the instruction's first bytes, little-endian */
+    uint32_t set;     /* which instruction set they belong to: SET_... */
     uint16_t size;    /* bytes in this piece */
     uint16_t store;   /* bytes in the whole store */
     uint8_t kind;
-    uint8_t cpl;
+    uint8_t user;     /* made by user mode */
     uint8_t io;       /* the store went to a device region */
-    uint8_t mmu;      /* QEMU's MMU index: 3 and 4 are the page-table walker, not the instruction */
+    uint8_t mmu;      /* QEMU's MMU index; some belong to the page-table walker, not to the instruction */
     uint8_t data[MAX_PIECE]; /* the piece's bytes in RAM right after the store */
     char comm[16];
     int32_t pid;             /* -1: unknown */
     uint32_t uncounted;      /* the instruction raised an exception, so it is not counted itself */
 };
 _Static_assert(sizeof(struct rec) == 104, "record layout is shared with records.py");
-
-struct insn {
-    uint64_t vaddr; /* at translation: only the page offset is trustworthy (CF_PCREL) */
-    uint32_t tb_n;
-    uint32_t idx;
-    bool counted;
-};
+enum { SET_X86 = 0, SET_A64 = 1, SET_A32 = 2, SET_T32 = 3 };
 
 struct range {
     uint64_t addr; /* page offset (win) or physical address (pa) */
@@ -99,17 +95,20 @@ struct range {
 };
 
 static struct {
-    uint64_t budget, extra, decr, qemu_icount, exclusive, cflags, env, eip, cs_base, cr3, hflags;
-    uint64_t gen_tb, tb_cflags;
+    uint64_t budget, extra, decr, qemu_icount, exclusive, cflags, env, gen_tb, tb_cflags;
+    uint64_t state; /* how much of the CPU state to compare at the end point */
 } L;
-/* The translation block that runs now, and how many of its instructions have begun, for hostwatch. */
-static struct { uint64_t start, count, counted, begun; } now;
+/* Where the guest's CPU state has the program counter, the privilege level and the instruction set. */
+static struct { bool used; uint64_t eip, cs_base, hflags; } on_x86;
+static struct { bool used; uint64_t pc, r15, aarch64, pstate, cpsr, thumb; } on_arm;
+static struct running_block now; /* for hostwatch */
 static struct call_filter filter; /* from hostwatch */
-static uint64_t arm_at = UINT64_MAX, end_at = UINT64_MAX;
+static uint64_t watch_from = UINT64_MAX, end_at = UINT64_MAX;
 static bool track; /* follow every block; the same for replays that are compared, so that their blocks are too */
-/* Physical address of the current-task pointer, how to turn a task's address into a physical one, and
- * the offsets of pid and comm. */
-static struct { uint64_t current, direct_map, image, pid, comm; } T;
+/* The running task: physical address of the pointer to it, and the pointer's size. The first task is part of the
+ * kernel image, all others are in the direct map, which starts at or above `direct`. Each shift makes such an
+ * address physical. Last the offsets of pid and comm. */
+static struct { uint64_t current, width, first, first_shift, direct, direct_shift, pid, comm; } T;
 static struct range win[MAX_RANGES], pa[MAX_RANGES];
 static int nwin, npa;
 static bool pa_ready;
@@ -175,35 +174,56 @@ static inline uint64_t icount_of(const struct insn *in)
     return in->counted ? end - in->tb_n + in->idx : end;
 }
 
-/* The page of EIP is right anywhere inside a TB; the offset is the instruction's own. This is how
- * QEMU itself recovers the PC of a position-independent TB (x86_restore_state_to_opc). */
+/* The program counter, right as to its page anywhere inside a TB. */
+static inline uint64_t cpu_pc(const char *env)
+{
+    if (on_arm.used) {
+        return *(const uint8_t *)(env + on_arm.aarch64) ? rd64(env + on_arm.pc) : *(const uint32_t *)(env + on_arm.r15);
+    }
+    if (*(const uint32_t *)(env + on_x86.hflags) & (1u << 15)) { /* HF_CS64 */
+        return rd64(env + on_x86.eip);
+    }
+    return (uint32_t)(rd64(env + on_x86.eip) + rd64(env + on_x86.cs_base));
+}
+
+static inline bool cpu_is_user(const char *env)
+{
+    if (!on_arm.used) {
+        return (*(const uint32_t *)(env + on_x86.hflags) & 3) == 3; /* CPL */
+    }
+    return *(const uint8_t *)(env + on_arm.aarch64) ? !(*(const uint32_t *)(env + on_arm.pstate) >> 2 & 3)
+                                                 : (*(const uint32_t *)(env + on_arm.cpsr) & 31) == 16;
+}
+
+static inline uint32_t cpu_set(const char *env)
+{
+    if (!on_arm.used) {
+        return SET_X86;
+    }
+    return *(const uint8_t *)(env + on_arm.aarch64) ? SET_A64 : *(const uint8_t *)(env + on_arm.thumb) ? SET_T32 : SET_A32;
+}
+
+/* The offset in the page is the instruction's own. This is how QEMU itself recovers the PC of a
+ * position-independent TB (x86_restore_state_to_opc, arm_restore_state_to_opc). */
 static inline uint64_t live_pc(uint64_t vaddr)
 {
-    const char *env = current_cpu + L.env;
-    uint64_t pc = rd64(env + L.eip);
-
-    if (!(*(const uint32_t *)(env + L.hflags) & (1u << 15))) { /* not HF_CS64: add the CS base */
-        pc = (uint32_t)(pc + rd64(env + L.cs_base));
-    }
-    return (pc & ~OFFMASK) | (vaddr & OFFMASK);
+    return (cpu_pc(current_cpu + L.env) & ~OFFMASK) | (vaddr & OFFMASK);
 }
 
 static void context(struct rec *r)
 {
-    const char *env = current_cpu + L.env;
     uint64_t task = 0;
 
-    r->cr3 = rd64(env + L.cr3);
-    r->cpl = *(const uint32_t *)(env + L.hflags) & 3;
+    r->user = cpu_is_user(current_cpu + L.env);
     r->pid = -1;
     if (T.current) {
-        cpu_physical_memory_rw(T.current, &task, 8, false);
-        if (task >= 0xffffffff80000000ull) {
-            task += T.image; /* init_task is part of the kernel image */
-        } else if (task >= T.direct_map) {
-            task -= T.direct_map;
-        } else {
+        cpu_physical_memory_rw(T.current, &task, T.width, false);
+        if (task != T.first && task < T.direct) {
             return; /* before Linux set the pointer up */
+        }
+        task += task == T.first ? T.first_shift : T.direct_shift;
+        if (cpu_physical_memory_is_io(task) || cpu_physical_memory_is_io(task + MAX(T.pid, T.comm) + 16)) {
+            return; /* not a task; and reading a device's register would change the guest */
         }
         cpu_physical_memory_rw(task + T.pid, &r->pid, 4, false);
         cpu_physical_memory_rw(task + T.comm, r->comm, sizeof(r->comm), false);
@@ -304,20 +324,26 @@ static void check_shadow(struct range *g, uint64_t icount, uint64_t pc)
     }
 }
 
-/*
- * The CPU at the start of the first block that reaches `end=`, as a hash, so that two replays can be
- * compared there. It leaves out the PC, which env may not have yet (the record's own is right), and the
- * arithmetic flags, which QEMU computes late.
- */
+/* Has env this word late or not at all while a block runs? The program counter, and on x86 the flags. */
+static bool late(uint64_t offset)
+{
+    if (on_arm.used) {
+        return offset == on_arm.r15 || (offset >= on_arm.pc && offset < on_arm.pc + 8);
+    }
+    return offset >= on_x86.eip && offset < on_x86.hflags;
+}
+
+/* The CPU at the start of the first block that reaches `end=`, as a hash, so that two replays can be
+ * compared there. The program counter is the record's own. */
 static void put_state(const struct insn *first)
 {
     const char *env = current_cpu + L.env;
     uint64_t hash = 0xcbf29ce484222325ull; /* FNV-1a */
     struct rec *r = emit();
 
-    for (uint64_t i = 0; i < ENV_BYTES; i += 8) {
-        if (i < L.eip || i >= L.hflags) {
-            hash = (hash ^ rd64(env + i)) * 0x100000001b3ull;
+    for (uint64_t i = 0; i < L.state; i += 4) {
+        if (!late(i)) {
+            hash = (hash ^ *(const volatile uint32_t *)(env + i)) * 0x100000001b3ull;
         }
     }
     r->kind = K_STATE;
@@ -339,8 +365,9 @@ static void tb_exec(unsigned int vcpu, void *udata)
     now.count = first->tb_n;
     now.counted = first->counted;
     now.begun = 0;
-    if (G_UNLIKELY(now.start + now.count > arm_at)) {
-        arm_at = UINT64_MAX;
+    now.insns = first;
+    if (G_UNLIKELY(now.start + now.count > watch_from)) {
+        watch_from = UINT64_MAX;
         syscall(ARM_CALL); /* returns when every thread has its watchpoints */
     }
     if (G_UNLIKELY(now.start + now.count >= end_at)) {
@@ -395,6 +422,8 @@ static void piece(const struct insn *in, qemu_plugin_meminfo_t info, uint64_t va
     r->size = size;
     r->store = store;
     r->mmu = info & 15;
+    r->code = in->code;
+    r->set = cpu_set(current_cpu + L.env);
     context(r);
     if (!hw) {
         return;
@@ -462,6 +491,7 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         in[i].tb_n = n;
         in[i].idx = i;
         in[i].counted = counted;
+        memcpy(&in[i].code, qemu_plugin_insn_data(qi), MIN(qemu_plugin_insn_size(qi), sizeof(in[i].code)));
         qemu_plugin_register_vcpu_mem_cb(qi, mem_store, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_W,
                                          &in[i]);
         if (track) {
@@ -527,8 +557,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         } else if (!strcmp(argv[i], "pa")) {
             add_range(pa, &npa, val);
         } else if (!strcmp(argv[i], "task")) {
-            if (sscanf(val, "%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64, &T.current,
-                       &T.direct_map, &T.image, &T.pid, &T.comm) != 5) {
+            if (sscanf(val, "%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64
+                       ":%" SCNx64, &T.current, &T.width, &T.first, &T.first_shift, &T.direct,
+                       &T.direct_shift, &T.pid, &T.comm) != 8 || T.width > sizeof(uint64_t)) {
                 errno = EINVAL;
                 die(argv[i]);
             }
@@ -536,31 +567,34 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
             ram_name = g_strdup(val);
         } else if (!strcmp(argv[i], "info")) {
             info_path = g_strdup(val);
-        } else if (!strcmp(argv[i], "arm")) {
-            arm_at = strtoull(val, NULL, 0);
+        } else if (!strcmp(argv[i], "from")) {
+            watch_from = strtoull(val, NULL, 0);
         } else if (!strcmp(argv[i], "end")) {
             end_at = strtoull(val, NULL, 0);
         } else if (!strcmp(argv[i], "layout")) {
-            have_layout = sscanf(val, "%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64
-                                 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64
-                                 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64,
-                                 &L.budget, &L.extra, &L.decr, &L.qemu_icount, &L.exclusive,
-                                 &L.cflags, &L.env, &L.eip, &L.cs_base, &L.cr3, &L.hflags,
-                                 &L.gen_tb, &L.tb_cflags) == 13;
+            have_layout = sscanf(val, "%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64
+                                 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64,
+                                 &L.budget, &L.extra, &L.decr, &L.qemu_icount, &L.exclusive, &L.cflags,
+                                 &L.env, &L.gen_tb, &L.tb_cflags, &L.state) == 10;
+        } else if (!strcmp(argv[i], "x86")) {
+            on_x86.used = sscanf(val, "%" SCNx64 ":%" SCNx64 ":%" SCNx64, &on_x86.eip, &on_x86.cs_base, &on_x86.hflags) == 3
+                && !strcmp(info->target_name, "x86_64");
+        } else if (!strcmp(argv[i], "arm")) {
+            on_arm.used = sscanf(val, "%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64 ":%" SCNx64,
+                              &on_arm.pc, &on_arm.r15, &on_arm.aarch64, &on_arm.pstate, &on_arm.cpsr, &on_arm.thumb) == 6
+                && (!strcmp(info->target_name, "aarch64") || !strcmp(info->target_name, "arm"));
         } else {
             fprintf(stderr, "lastwrite: unknown argument %s\n", argv[i]);
             return -1;
         }
     }
-    if (strcmp(info->target_name, "x86_64") || !have_layout || log_fd < 0 || !npa != !info_path) {
-        fprintf(stderr, "lastwrite: need an x86_64 system target, log= and layout=, and info= with pa=\n");
+    if (on_x86.used == on_arm.used || !have_layout || log_fd < 0 || !info_path) {
+        fprintf(stderr, "lastwrite: need log=, info=, layout=, and x86= or arm= as fits this system target\n");
         return -1;
     }
     track = npa || end_at != UINT64_MAX;
-    if (npa) {
-        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); /* lets hostwatch attach */
-        qemu_plugin_register_vcpu_init_cb(id, write_info);
-    }
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY); /* lets hostwatch attach, and pry read the CPU's state */
+    qemu_plugin_register_vcpu_init_cb(id, write_info);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans);
     qemu_plugin_register_atexit_cb(id, at_exit, NULL);
     return 0;
