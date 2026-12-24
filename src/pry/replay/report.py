@@ -73,15 +73,21 @@ def _write(answer: dict[str, Any]) -> list[str]:
     if "store_size" in write:
         other = " (another mapping of the same page)" if write["other_mapping"] else ""
         whole = f", part of a store of {write['store_size']}," if write["store_size"] > write["size"] else ""
+        block = ""
+        if "block" in write:
+            whole, block = "", f", part of the block of {_plural(write['store_size'], 'byte')} at {write['block']}"
         lines.append(f"  wrote    {_plural(write['size'], 'byte')}{whole} at {write['address']}{other}, "
-                     f"physical {write['physical']}")
+                     f"physical {write['physical']}{block}")
+    if write.get("failed") or write.get("may_have_failed"):
+        lines.append(f"  caution  the compare-and-swap {'failed' if write.get('failed') else 'may have failed'}: QEMU then "
+                     "stores the old value again, a CPU stores nothing")
     lines += [f"  before   {_hex(write['before'])}", f"  after    {_hex(write['after'])}"
               + ("" if write["changed"] else "  (unchanged)")]
     task = _task(write.get("task"))
     if task:
         lines.append(f"  task     {task}")
-    if "qemu_calls" in write:
-        lines.append("  in QEMU  " + " < ".join(call.split("+")[0].split(".")[0] for call in write["qemu_calls"][:8]))
+    if "qemu_calls" in write and "block" not in write:
+        lines.append("  in QEMU  " + _calls(write["qemu_calls"][:8]))
     if len(write["frames"]) > 1:
         after = (" (just after the write)" if write.get("context_after")
                  else " (one instruction earlier)" if write.get("uncounted") else "")
@@ -94,16 +100,25 @@ def _write(answer: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _calls(names: list[str]) -> str:
+    return " < ".join(name.split("+")[0].split(".")[0] for name in names)
+
+
+def _doubt(entry: dict[str, Any]) -> str:
+    return "  [the old value: a compare-and-swap that may have failed]" if "may_have_failed" in entry else ""
+
+
 def _history(entries: list[dict[str, Any]]) -> list[str]:
     lines = ["", f"history ({_plural(len(entries), 'write')}, oldest first)"]
     for entry in entries:
-        if entry["by"] in ("instruction", "page-walk") and "pc" in entry:
-            what = f"{entry['size']} @ {entry['physical']} = {_hex(entry['data'])}  {_where(entry)}"
+        if "pc" in entry:
+            what = (f"{entry['size']} @ {entry['physical']} = {_hex(entry['data'])}" if "size" in entry
+                    else f"some of the range = {_hex(entry['data'])}")
             who = f"  {entry['task']}" if "task" in entry else ""
-            lines.append(f"  {entry['icount']:>12}  {what}{who}" + ("  [page walk]" if entry["by"] == "page-walk" else ""))
+            note = "  [page walk]" if entry["by"] == "page-walk" else _doubt(entry)
+            lines.append(f"  {entry['icount']:>12}  {what}  {_where(entry)}{who}{note}")
         else:
-            calls = " < ".join(call.split("+")[0].split(".")[0] for call in entry["qemu_calls"])
-            lines.append(f"  {entry['icount']:>12}  {entry['by']}, range = {_hex(entry['data'])}  {calls}")
+            lines.append(f"  {entry['icount']:>12}  {entry['by']}, range = {_hex(entry['data'])}  {_calls(entry['qemu_calls'])}")
     return lines
 
 
@@ -111,9 +126,16 @@ def render(answer: dict[str, Any]) -> str:
     what = (f"page-table entry for virtual address {answer['address']}" if answer["space"] == "page-table entry"
             else f"{answer['space']} address {answer['address']}, {_plural(answer['length'], 'byte')}")
     head = f"{what}, before instruction {answer['end_icount']}"
+    if "hint" in answer:
+        head += f"\n  note: {answer['hint']}"
     if answer["status"] != "found":
         return f"{head}\n  unknown: {answer['reason']}\n"
     lines = [head, *_write(answer)]
+    failed = answer.get("failed_exchanges", [])
+    if failed:
+        lines += ["", "after it only compare-and-swaps that failed: QEMU then stores the old value again, a CPU stores nothing"]
+        for entry in reversed(failed):
+            lines.append(f"  {_when(entry)}  {_where(entry)}  {entry['instruction'] or ''}".rstrip())
     if "last_change" in answer:
         change = answer["last_change"]
         lines += ["", "the last write did not change the value; the last change was"]
@@ -121,14 +143,19 @@ def render(answer: dict[str, Any]) -> str:
             lines.append("  none: every write before the end point left the same value")
         elif change["by"] == "change without a store":
             lines.append(f"  made without a store (device, interrupt or page walk), noticed at instruction {change['icount']}")
+        elif "qemu_calls" in change:
+            when = "during" if change["during_instruction"] else "after"
+            lines.append(f"  made {_WRITERS[change['by']]}, {when} instruction {change['icount']}: {_calls(change['qemu_calls'])}")
         else:
             lines.append(f"  {_when(change)}  {_where(change)}")
     if "bytes" in answer:
         lines += ["", "last writer of each byte"]
         for part in answer["bytes"]:
             span = f"+{part['offset']}" if part["size"] == 1 else f"+{part['offset']}..{part['offset'] + part['size'] - 1}"
-            owner = "nothing" if part.get("by") == "nothing" else f"{_when(part)}  {_where(part)}"
+            owner = "nothing" if part.get("by") == "nothing" else f"{_when(part)}  {_where(part)}{_doubt(part)}"
             lines.append(f"  {span:<8} {owner}")
+    elif "bytes_unknown" in answer:
+        lines += ["", f"last writer of each byte: not known, because {answer['bytes_unknown']}"]
     if "history" in answer:
         lines += _history(answer["history"])
     end = answer["end"]
@@ -136,6 +163,7 @@ def render(answer: dict[str, Any]) -> str:
     level = f" (level {end['level']} of the page tables)" if "level" in end else ""
     matched = answer["matched_recording"]
     seen = "no write" if answer["last_write"]["by"] == "nothing" else "this write and no later one"
+    seen += " but the failed compare-and-swaps" if failed else ""
     lines += ["", f"end point: {end['pc']}  {end['function'] or ''}".rstrip() + f"{task}; bytes {_hex(end['bytes'])}, "
               f"physical {', '.join(end['physical'])}{level}",
               f"checked: the replays agree, and host watchpoints on the RAM saw {seen}; the whole recording "

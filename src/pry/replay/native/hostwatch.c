@@ -164,7 +164,9 @@ static void put_data(void)
 
 static void put_context(pid_t tid)
 {
-    uint64_t budget = 0, extra = 0, base = 0, tb[4] = {0};
+    uint64_t budget = 0, extra = 0, base = 0;
+    struct running_block now = {0};
+    struct insn insn = {0};
     uint16_t decr = 0;
     int32_t exception = 0;
     uint8_t env[ENV_BYTES];
@@ -174,10 +176,14 @@ static void put_context(pid_t tid)
     peek(cpu + L.decr, &decr, 2);
     peek(cpu + L.exception, &exception, 4);
     peek(timers + L.qemu_icount, &base, 8);
-    peek(block, tb, sizeof(tb)); /* `now` in lastwrite.c */
+    peek(block, &now, sizeof(now));
+    if (now.begun) { /* the instruction that runs, or ran last */
+        peek((uint64_t)&now.insns[now.begun - 1], &insn, sizeof(insn));
+    }
     fprintf(out, "\"tid\":%d,\"icount\":%" PRIu64 ",\"exception\":%d,\"block\":[%" PRIu64 ",%" PRIu64
-            ",%s,%" PRIu64 "],", tid, base + budget - extra - decr, exception, tb[0], tb[1],
-            tb[2] ? "true" : "false", tb[3]);
+            ",%s,%" PRIu64 "],\"offset\":%u,\"code\":%" PRIu32 ",", tid, base + budget - extra - decr, exception,
+            now.start, now.count, now.counted ? "true" : "false", now.begun, (unsigned)(insn.vaddr & 0xfff),
+            insn.code);
     put_data();
     fprintf(out, ",\"env\":\"");
     if (peek(cpu + L.env, env, sizeof(env))) {

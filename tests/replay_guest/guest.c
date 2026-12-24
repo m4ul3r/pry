@@ -258,6 +258,8 @@ int main(void)
         asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xc0000080));
         asm volatile("wrmsr" ::"a"(low | 1 << 12), "d"(high), "c"(0xc0000080));
         asm volatile("wrmsr" ::"a"((u32)PAGE(31)), "d"(0), "c"(0xc0010117));
+        STQ(d_vmrun_beside, D(31) + 0x5d0, 0x3131313131313131);
+        STQ(d_vmrun, D(31) + 0x5d8, 0x3131313131313131);
         asm volatile(LABEL(w_vmrun) "vmrun\n stgi" ::"a"(PAGE(32)) : "memory");
     }
 

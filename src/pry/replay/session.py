@@ -250,20 +250,18 @@ class Replay:
         finally:
             self._socket.settimeout(STALL_SECONDS)
 
-    def registers(self) -> dict[str, Any]:
-        """`info registers`, and the values of it that the query needs."""
-        text = self.monitor("info registers")
-        value = {name: int(number, 16) for name, number in
-                 re.findall(r"\b(RIP|EIP|RSP|ESP|CR0|CR3|CR4|RFL|EFL)\s*=\s*([0-9a-f]+)", text)}
-        table = re.search(r"IDT=\s*([0-9a-f]+)", text)
-        base = {name: int(number, 16) for name, number in
-                re.findall(r"^(CS|GS)\s*=[0-9a-f]+ ([0-9a-f]+)", text, re.M)}
-        level = re.search(r"CPL=(\d)", text)
-        return {
-            "text": text, "rip": value.get("RIP", value.get("EIP", 0)), "cr3": value["CR3"],
-            "cr4": value["CR4"], "idt": int(table[1], 16) if table else 0, "cs_base": base.get("CS", 0),
-            "cpl": int(level[1]) if level else 0,
-        }
+    def host_memory(self, address: int, size: int) -> bytes:
+        """QEMU's own memory. The plugin lets pry read it."""
+        with open(f"/proc/{self.pid}/mem", "rb", buffering=0) as memory:
+            data = os.pread(memory.fileno(), size, address)
+        if len(data) != size:
+            raise ReplayError(f"QEMU's memory at {address:#x} cannot be read")
+        return data
+
+    @property
+    def cpu_address(self) -> int:
+        """Where QEMU keeps the state of the guest's CPU."""
+        return int(json.loads(self._qmp_path.with_name("info.json").read_text(encoding="utf-8"))["cpu"])
 
     def physical(self, addr: int, size: int) -> bytes:
         """Guest RAM by physical address; ReplayError when it is not RAM."""
@@ -276,24 +274,6 @@ class Replay:
                 raise ReplayError(f"physical address {addr:#x} cannot be read: {text[:120]}")
             data += chunk
         return bytes(data)
-
-    def translate(self, vaddr: int) -> int | None:
-        """Physical address behind `vaddr` in the address space loaded now."""
-        text = self.monitor(f"gva2gpa {vaddr:#x}")
-        found = re.search(r"gpa: (0x[0-9a-f]+)", text)
-        return int(found[1], 16) if found else None
-
-    def page_table_entry(self, vaddr: int) -> tuple[int, int]:
-        """(level, physical address) of the entry that maps `vaddr` now, or that says it is not mapped."""
-        registers = self.registers()
-        table = registers["cr3"] & 0x000F_FFFF_FFFF_F000
-        for level in range(5 if registers["cr4"] & 1 << 12 else 4, 0, -1):
-            slot = table + 8 * (vaddr >> 12 + 9 * (level - 1) & 511)
-            entry = int.from_bytes(self.physical(slot, 8), "little")
-            if level == 1 or not entry & 1 or level < 4 and entry & 0x80:
-                return level, slot
-            table = entry & 0x000F_FFFF_FFFF_F000
-        raise AssertionError("a page walk ends at level 1")
 
     def ram_block(self, paddr: int) -> tuple[str, int] | None:
         """(RAM block, offset in it) behind a physical address, or None when it is not memory."""
